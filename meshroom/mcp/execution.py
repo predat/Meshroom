@@ -4,13 +4,19 @@ MCP tools running the open project through the application's TaskManager, like t
 Statuses are reported as Meshroom exposes them (node and chunk status, execution mode, times): Meshroom has no
 progress percentage, so none is given.
 """
+import json
 import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
 import time
 from typing import List
 
 import meshroom.core
 from meshroom.core.submitter import SubmitterOptionsEnum, jobManager
-from meshroom.mcp import background, pipeline
+from meshroom.mcp import background, pipeline, sfmStats
 from meshroom.mcp.editing import checkTopLevelKeysKept, editState, findNode
 from meshroom.mcp.rpc import LogCapture, Tool
 from meshroom.mcp.tools import Session, ToolError, addList, makeTool, outputFiles
@@ -411,6 +417,83 @@ def getOutputs(session: Session, arguments: dict) -> dict:
     return data
 
 
+# Structure from motion statistics
+
+SFM_EXTENSIONS = (".sfm", ".abc", ".usd", ".usda", ".usdc")
+SFM_STATS_TIMEOUT = 120
+
+
+def sfmFileAttributes(node) -> list:
+    """ The enabled File outputs of the node whose value is an SfMData file, in the descriptor's order. """
+    return [a for a in node.attributes if a.isOutput and a.enabled and a.type == "File"
+            and isinstance(a.evalValue, str) and a.evalValue.lower().endswith(SFM_EXTENSIONS)]
+
+
+def sfmStatsCommand(node, path: str) -> tuple:
+    """
+    The command running the sfmStats script on 'path' in the environment of the node's plugin, as Meshroom runs
+    its Python nodes, and the environment to run it with (None: Meshroom's own).
+    """
+    provider = node.nodeDesc.provider if node.nodeDesc else None
+    if not provider or not provider.processEnv:
+        return [sys.executable, sfmStats.__file__, path], None
+    env = provider.runtimeEnv
+    cmd = shlex.split(f'{provider.commandPrefix}python "{sfmStats.__file__}" "{path}"{provider.commandSuffix}')
+    cmd[0] = shutil.which(cmd[0], path=env.get("PATH") if env else None) or cmd[0]
+    return cmd, env
+
+
+def runSfmStats(node, path: str) -> dict:
+    """ Run the sfmStats script in its own process: a crash of pyalicevision must not reach Meshroom. """
+    cmd, env = sfmStatsCommand(node, path)
+    process = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               start_new_session=os.name != "nt")
+    try:
+        out, err = process.communicate(timeout=SFM_STATS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # Its own session: kill the processes it started too (e.g. under "rez env")
+        if os.name != "nt":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+        process.communicate()
+        raise ToolError("TIMEOUT", f"Reading {path} took more than {SFM_STATS_TIMEOUT} s: stopped.")
+    errorTail = err.strip()[-2000:]
+    if process.returncode == sfmStats.NO_PYALICEVISION:
+        raise ToolError("UNAVAILABLE", f"The AliceVision Python bindings are not available in the environment of "
+                        f"{node.nodeType}: {errorTail}")
+    lines = out.strip().splitlines()
+    if process.returncode != 0 or not lines:
+        raise ToolError("READ_FAILED", f"Reading {path} failed (exit code {process.returncode}): {errorTail}")
+    # The bindings may print their own log lines on stdout: the result is the last line
+    return json.loads(lines[-1])
+
+
+def getSfmStats(session: Session, arguments: dict) -> dict:
+    node = findNode(session.graph(), arguments["node"])
+    candidates = sfmFileAttributes(node)
+    if "attribute" in arguments:
+        attribute = next((a for a in node.attributes if a.name == arguments["attribute"]), None)
+        if attribute is None or attribute.type != "File":
+            raise ToolError("INVALID_ARGUMENT", f"{node.name} has no File attribute {arguments['attribute']!r}; "
+                            f"its SfMData outputs: {[a.name for a in candidates]}")
+    elif candidates:
+        attribute = candidates[0]
+    else:
+        raise ToolError("NO_SFM_OUTPUT", f"{node.name} ({node.nodeType}) has no SfMData output ({', '.join(SFM_EXTENSIONS)})"
+                        ": name the attribute holding the file with 'attribute'.")
+    path = attribute.evalValue
+    if not isinstance(path, str) or not os.path.isfile(path):
+        raise ToolError("NO_FILE", f"{path!r} does not exist: {node.name} is {node.globalStatus}.")
+    start = time.time()
+    stats = runSfmStats(node, path)
+    views = stats.pop("views")
+    data = {"node": node.name, "attribute": attribute.name, "file": path, **stats,
+            "seconds": round(time.time() - start, 3)}
+    addList(data, "views", views)
+    return data
+
+
 # Declarations
 
 def createExecutionTools(session: Session) -> List[Tool]:
@@ -476,6 +559,19 @@ def createExecutionTools(session: Session) -> List[Tool]:
                      "confirm": {"type": "boolean", "description": "Required to actually act"},
                  }},
                  bind(controlJob)),
+        makeTool("meshroom_get_sfm_stats",
+                 "Statistics of a structure from motion result, read by AliceVision (pyalicevision) in a separate "
+                 "process in the environment of the node's plugin: number of views and of reconstructed views, poses, "
+                 "rigs, landmarks, observations, track length and observations per reconstructed view (min, median, "
+                 "mean, max), intrinsics (type, views), and the views, not reconstructed first, then the least "
+                 "observed. The file is the node's first SfMData output (.sfm, .abc, .usd*), or the File attribute "
+                 "named by 'attribute'. No reprojection errors: the bindings cannot compute them. Meshroom waits "
+                 f"for the result (at most {SFM_STATS_TIMEOUT} s, 'seconds' gives the time taken). Read-only.",
+                 {"type": "object", "additionalProperties": False, "required": ["node"], "properties": {
+                     "node": {"type": "string", "description": "Node name, e.g. SfMExpanding_1"},
+                     "attribute": {"type": "string", "description": "File attribute holding the SfMData file"},
+                 }},
+                 bind(getSfmStats)),
         makeTool("meshroom_get_outputs",
                  "Output attributes of nodes with their resolved values. For files: 'pattern' (placeholders such "
                  "as <VIEW_ID> replaced by '*'), the number of files on disk that 'matches' it, and the number "
