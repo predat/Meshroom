@@ -404,7 +404,10 @@ class Scene(UIGraph):
         self._workerThreads.join()
 
     def setActive(self, active):
+        if self._active == active:
+            return
         self._active = active
+        self.activeChanged.emit()
 
     @Slot()
     def clear(self):
