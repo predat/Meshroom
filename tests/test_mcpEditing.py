@@ -670,3 +670,59 @@ def test_undoRedoAreLockedDuringComputation(editor, call):
             assert isError and data["error"] == code, (name, data)
     finally:
         editor.undoStack.unlock()
+
+
+@pytest.fixture
+def computedProject(editor, projectRoot):
+    """ The fixture saved in the project root, with a file in the cache folder of each node. """
+    editor.saveAs(str(projectRoot / "project.mg"))
+    for node in editor.graph.nodes:
+        os.makedirs(node.internalFolder)
+        open(os.path.join(node.internalFolder, "output.txt"), "w").close()
+    return editor.graph
+
+
+@pyside
+def test_deleteData(editor, call, computedProject):
+    graph = computedProject
+    folders = {node.name: node.internalFolder for node in graph.nodes}
+    data, isError = call("meshroom_delete_data", nodes=["AppendText_1"], following=True)
+    assert not isError and "Would delete" in data["change"]
+    assert [n["name"] for n in data["nodes"]] == ["AppendText_1", "AppendFiles_1"]
+    assert all(os.path.exists(f) for f in folders.values())
+    data, isError = call("meshroom_delete_data", nodes=["AppendText_2"], confirm=True)
+    assert not isError, data
+    assert data["nodes"] == [{"name": "AppendText_2", "status": "NONE", "folder": folders["AppendText_2"]}]
+    assert not os.path.exists(folders["AppendText_2"]) and os.path.exists(folders["AppendText_1"])
+    data, isError = call("meshroom_delete_data", nodes=["AppendText_1"], following=True, confirm=True)
+    assert not isError and "notDeleted" not in data
+    assert not any(os.path.exists(f) for f in folders.values())
+    assert editor.undoStack.isClean()
+
+
+@pyside
+def test_deleteDataRefusals(editor, call, computedProject, tmp_path, monkeypatch):
+    graph = computedProject
+    data, isError = call("meshroom_delete_data", nodes=[])
+    assert isError and data["error"] == "INVALID_ARGUMENT"
+    data, isError = call("meshroom_delete_data", nodes=["Nope_1"])
+    assert isError and data["error"] == "NODE_NOT_FOUND"
+    # A downstream node being computed refuses the whole deletion
+    graph.node("AppendFiles_1").locked = True
+    data, isError = call("meshroom_delete_data", nodes=["AppendText_1"], following=True, confirm=True)
+    assert isError and data["error"] == "NODE_LOCKED"
+    graph.node("AppendFiles_1").locked = False
+    # A folder leading out of the cache is never deleted
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    folder = graph.node("AppendText_2").internalFolder
+    shutil.rmtree(folder)
+    os.symlink(outside, folder)
+    data, isError = call("meshroom_delete_data", nodes=["AppendText_2"], confirm=True)
+    assert isError and data["error"] == "OUTSIDE_CACHE"
+    assert (outside / "keep.txt").exists()
+    monkeypatch.setattr(editor, "isComputingLocally", lambda: True)
+    data, isError = call("meshroom_delete_data", nodes=["AppendText_1"], confirm=True)
+    assert isError and data["error"] == "COMPUTING"
+    assert os.path.exists(graph.node("AppendText_1").internalFolder)

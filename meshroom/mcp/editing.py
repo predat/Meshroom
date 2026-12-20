@@ -616,6 +616,62 @@ def undoOrRedo(session: Session, arguments: dict, redo: bool) -> dict:
     return data
 
 
+# Deleting computed data
+
+def deleteData(session: Session, arguments: dict) -> dict:
+    editor = session.editor()
+    graph = editor.graph
+    if not arguments["nodes"]:
+        raise ToolError("INVALID_ARGUMENT", "'nodes' must name at least one node")
+    requested = [findNode(graph, name) for name in arguments["nodes"]]
+    for node in requested:
+        if not node.isComputableType:
+            raise ToolError("NOT_COMPUTABLE", f"{node.name} computes nothing: it has no data to delete.")
+    if editor.isComputingLocally() or editor.isComputingExternally():
+        raise ToolError("COMPUTING", "A computation is running: its nodes may read the data to delete. Wait for it "
+                        "or cancel it first.")
+    if not graph.cacheDir:
+        raise ToolError("NEVER_SAVED", "The project was never saved: it has no cache folder.")
+    # As 'Delete Data From Here': the nodes and all the nodes depending on them
+    following = arguments.get("following", False)
+    nodes = graph.dfsOnDiscover(startNodes=requested, reverse=True, dependenciesOnly=True)[0] if following else requested
+    # Nodes with the same UID share their folder: deleting it deletes their data too
+    names = {node.name for node in nodes}
+    sharing = {d.name: d for node in nodes for d in node.duplicates if d.name not in names}
+    for node in list(nodes) + list(sharing.values()):
+        if node.locked:
+            raise ToolError("NODE_LOCKED", f"{node.name} is locked (being computed or submitted).")
+    cacheDir = os.path.realpath(graph.cacheDir)
+    folders = {}
+    for node in nodes:
+        folder = node.internalFolder
+        if folder and os.path.exists(folder):
+            if not security.isUnder(os.path.realpath(folder), cacheDir):
+                raise ToolError("OUTSIDE_CACHE", f"The folder of {node.name}, {folder}, is not inside the cache folder "
+                                f"{graph.cacheDir}: deleting it is refused.")
+            folders[node.name] = folder
+    data = {"nodes": [{"name": node.name, "status": node.globalStatus, "folder": folders.get(node.name)}
+                      for node in nodes if node.isComputableType],
+            "sharedWith": sorted(sharing)}
+    if not arguments.get("confirm"):
+        return {"change": f"Would delete the folders of {len(folders)} nodes; nothing deleted: pass confirm=true "
+                          "(it cannot be undone)", **data}
+    with LogCapture() as capture:
+        try:
+            editor.clearData(nodes)
+        except Exception as e:
+            raise ToolError("MUTATION_FAILED", f"{type(e).__name__}: {e}")
+    notDeleted = sorted(name for name, folder in folders.items() if os.path.exists(folder))
+    for item in data["nodes"]:
+        item["status"] = graph.node(item["name"]).globalStatus
+    data = {"change": f"Deleted the folders of {len(folders) - len(notDeleted)} nodes", **data}
+    if notDeleted:
+        data["notDeleted"] = notDeleted
+    if capture.lines:
+        data["warnings"] = capture.lines
+    return data
+
+
 # Opening and creating projects
 
 def projectToOpen(session: Session, path: str) -> str:
@@ -783,6 +839,21 @@ def createEditingTools(session: Session) -> List[Tool]:
                  "it (REDO_LOCKED).",
                  schema([], expected=expectedChange),
                  lambda arguments: undoOrRedo(session, arguments, redo=True)),
+        makeTool("meshroom_delete_data",
+                 "COSTLY, CANNOT BE UNDONE: delete the computed data of nodes (their folder in the cache), as 'Delete "
+                 "Data' in the Graph Editor; with following=true, also the data of the nodes depending on them, as "
+                 "'Delete Data From Here'. Their status becomes NONE. Without confirm=true, only lists the folders it "
+                 "would delete, and 'sharedWith': the nodes with the same UID, whose data is the same folder. Refused "
+                 "while a computation runs (COMPUTING), for locked nodes (NODE_LOCKED) and for a folder outside of "
+                 "the project's cache (OUTSIDE_CACHE).",
+                 {"type": "object", "additionalProperties": False, "required": ["nodes"],
+                  "properties": {
+                      "nodes": {"type": "array", "items": {"type": "string"}, "description": "Names of the nodes"},
+                      "following": {"type": "boolean",
+                                    "description": "Also the nodes depending on them; default false"},
+                      "confirm": {"type": "boolean", "description": "Required to actually delete"},
+                  }},
+                 bind(deleteData)),
         makeTool("meshroom_open_project",
                  "Open a project file (an absolute .mg path inside a project root of the 'MCP/projectRoots' setting) "
                  "in place of the open project, as File > Open does; it becomes a recent project. Refused while a "
