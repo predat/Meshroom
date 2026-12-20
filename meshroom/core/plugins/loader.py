@@ -97,7 +97,7 @@ class PluginLoader:
 
         Returns:
             Plugin: the loaded plugin, or None if its folders do not exist, if its name is already
-                    used, or if it does not provide any node description, submitter, or template.
+                    used, or if it does not provide any node description, submitter, template, or menu.
         """
         rootPath = Path(pluginFolder)
         if not rootPath.is_dir():
@@ -171,7 +171,7 @@ class PluginLoader:
         self._loadRootFolder(plugin, pluginPackage, hostPath, issues)
 
         # Execute the plugin's menu declarations, if any.
-        self._loadMenu(pluginPackage, hostPath, issues)
+        hasMenu = self._loadMenu(pluginPackage, hostPath, issues)
 
         # Log issues.
         issues.log(pluginName)
@@ -179,8 +179,9 @@ class PluginLoader:
         # Check if the plugin is empty.
         if (len(plugin.nodeDescProviders) <= 0
                 and len(plugin.submitterProviders) <= 0
-                and len(plugin.templates) <= 0):
-            logging.debug(f"Plugin '{metadata.name}' ({pluginFolder}) does not contain modules/templates.")
+                and len(plugin.templates) <= 0
+                and not hasMenu):
+            logging.debug(f"Plugin '{metadata.name}' ({pluginFolder}) does not contain modules/templates/menus.")
             return None
 
         return plugin
@@ -197,7 +198,7 @@ class PluginLoader:
         for moduleName in [name for name in sys.modules if name == pluginPackage or name.startswith(f"{pluginPackage}.")]:
             del sys.modules[moduleName]
 
-    def _loadMenu(self, packageName: str, hostPath: Path, issues: _LoadIssues):
+    def _loadMenu(self, packageName: str, hostPath: Path, issues: _LoadIssues) -> bool:
         """
         Execute the plugin's menu declaration file ("menu.py" at the root of its host modules),
         so that the plugin can register its menus. The file is executed as the module
@@ -211,18 +212,21 @@ class PluginLoader:
             packageName: the dotted name of the plugin's virtual package.
             hostPath: the plugin's host modules folder (its "meshroom" folder).
             issues: the collector for the issues found while loading the plugin.
+
+        Returns:
+            bool: whether a menu declaration file was executed without error.
         """
         # Read at call time: the backend is chosen after this module may have been imported.
         if meshroom.common.CurrentBackend != Backend.PYSIDE:
-            return
+            return False
 
         menuFile = hostPath / PLUGIN_MENU_FILE
         if not menuFile.is_file():
-            return
+            return False
 
         # Register the package now that the folder is known to provide the menu module.
         self._registerPackage(packageName, hostPath)
-        self._execModule(f"{packageName}.menu", menuFile, issues)
+        return self._execModule(f"{packageName}.menu", menuFile, issues) is not None
 
     def _loadRootFolder(self, plugin: Plugin, packageName: str, folderRootPath: Path, issues: _LoadIssues):
         """

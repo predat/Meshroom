@@ -473,7 +473,7 @@ class TestPluginLoader:
         assert menuModuleName not in sys.modules
 
     def test_menuLoadedWithoutNodes(self, tmp_path, monkeypatch):
-        """ A plugin with only a menu declaration still gets its menu executed. """
+        """ A plugin with only a menu declaration is loaded, and its menu executed. """
         monkeypatch.setattr("meshroom.common.CurrentBackend", Backend.PYSIDE)
         counterFile = tmp_path / "menu_count.txt"
         writeFile(tmp_path / "meshroom/menu.py", _menuSource(str(counterFile)))
@@ -481,12 +481,22 @@ class TestPluginLoader:
         loader = PluginLoader()
         plugin = loader.loadPlugin("menuOnlyPlugin", str(tmp_path), PluginType.PATH)
 
-        # The plugin itself is empty and not returned...
-        assert plugin is None
-        # ... but its menu declaration was still executed.
+        # The plugin has no node, submitter nor template, but is returned for its menu...
+        assert plugin is not None and plugin.name == "menuOnlyPlugin"
+        assert not plugin.nodeDescProviders and not plugin.submitterProviders and not plugin.templates
+        # ... whose declaration was executed.
         assert counterFile.read_text() == "1"
 
         loader.unloadPlugin("menuOnlyPlugin")
+
+    def test_brokenMenuOnlyPluginNotLoaded(self, tmp_path, monkeypatch):
+        """ A plugin whose only content is a failing menu declaration provides nothing: it is not returned. """
+        monkeypatch.setattr("meshroom.common.CurrentBackend", Backend.PYSIDE)
+        writeFile(tmp_path / "meshroom/menu.py", _brokenSource())
+
+        loader = PluginLoader()
+        assert loader.loadPlugin("brokenMenuOnlyPlugin", str(tmp_path), PluginType.PATH) is None
+        loader.unloadPlugin("brokenMenuOnlyPlugin")
 
     def test_brokenMenuDoesNotBlockPlugin(self, tmp_path, caplog, monkeypatch):
         """ A failing "menu.py" is logged as an issue, but the plugin still loads. """
