@@ -15,9 +15,11 @@ import time
 from typing import Callable, List, Optional
 
 import meshroom
-from meshroom.core import cacheFolderName, pluginManager
+from meshroom.core import cacheFolderName, nodeVersion, pluginManager
 from meshroom.core.attribute import ChoiceParam, ListAttribute
 from meshroom.core.graph import Graph
+from meshroom.core.graphIO import getTemplateInfo
+from meshroom.core.plugins.base import NodeDescProviderStatus
 from meshroom.mcp import security
 from meshroom.mcp.rpc import Tool
 
@@ -468,6 +470,52 @@ def listProjects(session: Session, arguments: dict) -> dict:
     return data
 
 
+def listNodeTypes(session: Session, arguments: dict) -> dict:
+    query = arguments.get("query", "").lower()
+    category = arguments.get("category")
+    providers = pluginManager.getNodeDescProviders()
+    nodeTypes = []
+    for name, provider in sorted(providers.items()):
+        nodeDesc = provider.nodeDescClass
+        # As BaseNode.getDocumentation: the class docstring when there is no documentation
+        documentation = (nodeDesc.documentation or nodeDesc.__doc__ or "").strip()
+        nodeType = {
+            "name": name,
+            "category": nodeDesc.category,
+            "plugin": provider.plugin.name if provider.plugin else None,
+            "version": nodeVersion(nodeDesc),
+            "summary": documentation.splitlines()[0][:MAX_VALUE_LENGTH] if documentation else "",
+        }
+        if provider.status is not NodeDescProviderStatus.VALID:
+            nodeType["error"] = provider.error or provider.status.name
+        if category is not None and nodeDesc.category != category:
+            continue
+        if query and not any(query in nodeType[key].lower() for key in ("name", "category", "summary")):
+            continue
+        nodeTypes.append(nodeType)
+    data = {"categories": sorted({p.nodeDescClass.category for p in providers.values()})}
+    addList(data, "nodeTypes", nodeTypes)
+    return data
+
+
+def listTemplates(session: Session, arguments: dict) -> dict:
+    templates = []
+    for key in sorted(meshroom.core.pipelineTemplates):
+        template = {"key": key}
+        try:
+            info = getTemplateInfo(key)
+        except ValueError as e:  # A broken template file is reported, not fatal
+            template["error"] = str(e)
+            info = {}
+        # Template headers can be edited by hand: keep text values only
+        template.update({field: info[field].strip() for field in ("label", "category", "description")
+                         if isinstance(info.get(field), str) and info[field].strip()})
+        templates.append(template)
+    data = {}
+    addList(data, "templates", templates)
+    return data
+
+
 def createTools(session: Session) -> List[Tool]:
     def bind(function):
         return lambda arguments: function(session, arguments)
@@ -520,4 +568,18 @@ def createTools(session: Session) -> List[Tool]:
                                    "description": f"Levels of subfolders scanned (default {LIST_PROJECTS_MAX_DEPTH})"},
                   }},
                  bind(listProjects)),
+        makeTool("meshroom_list_node_types",
+                 "List the node types that meshroom_add_node can add: name, category, plugin, version and the first "
+                 "line of their documentation; 'error' for a node type whose description failed to load. Read-only.",
+                 {"type": "object", "additionalProperties": False,
+                  "properties": {
+                      "query": {"type": "string", "description": "Only the node types whose name, category or "
+                                                                 "summary contains this text, case ignored"},
+                      "category": {"type": "string", "description": "Only the node types of this category"},
+                  }},
+                 bind(listNodeTypes)),
+        makeTool("meshroom_list_templates",
+                 "List the pipeline templates that meshroom_new_project can create a project from: key, and the "
+                 "label, category and description of their metadata when they have some. Read-only.",
+                 NO_ARGUMENTS, bind(listTemplates)),
     ]

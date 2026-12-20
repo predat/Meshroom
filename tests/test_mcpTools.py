@@ -43,7 +43,8 @@ def session(graph):
 def test_toolsDeclareObjectSchemas(session):
     names = [t.name for t in createTools(session)]
     assert names == ["meshroom_environment", "meshroom_inspect_project", "meshroom_get_node",
-                     "meshroom_validate_graph", "meshroom_list_projects"]
+                     "meshroom_validate_graph", "meshroom_list_projects", "meshroom_list_node_types",
+                     "meshroom_list_templates"]
     for tool in createTools(session):
         assert tool.inputSchema["type"] == "object"
         assert tool.inputSchema["additionalProperties"] is False
@@ -297,3 +298,51 @@ def test_outputFiles(graphSavedOnDisk):
         assert tools.outputFiles(perView.views)["matches"] == 2
         assert tools.outputFiles(cameraInit.output) == {
             "pattern": f"{cameraInit.internalFolder}/cameraInit.sfm", "matches": 0, "expected": 1}
+
+
+class DocstringNode(desc.Node):
+    """ Documented by its docstring. """
+    category = "Testing"
+
+
+class DocumentedNode(desc.Node):
+    category = "Testing"
+    documentation = """
+First line of the documentation.
+
+Details.
+"""
+
+
+def test_listNodeTypes(session):
+    with registeredNodeTypes([DocumentedNode, DocstringNode]):
+        data, isError = callTool(session, "meshroom_list_node_types")
+        assert not isError
+        nodeType = next(t for t in data["nodeTypes"] if t["name"] == "DocumentedNode")
+        assert nodeType["category"] == "Testing" and nodeType["summary"] == "First line of the documentation."
+        assert "error" not in nodeType and "Testing" in data["categories"]
+        docstringNode = next(t for t in data["nodeTypes"] if t["name"] == "DocstringNode")
+        assert docstringNode["summary"] == "Documented by its docstring."
+        for arguments, expected in [({"category": "Testing"}, ["DocstringNode", "DocumentedNode"]),
+                                    ({"query": "FIRST LINE"}, ["DocumentedNode"]),
+                                    ({"query": "documentednode"}, ["DocumentedNode"])]:
+            data, _ = callTool(session, "meshroom_list_node_types", **arguments)
+            assert [t["name"] for t in data["nodeTypes"]] == expected, arguments
+        data, _ = callTool(session, "meshroom_list_node_types", query="noSuchNodeType")
+        assert data["nodeTypes"] == []
+
+
+def test_listTemplates(session, tmp_path, monkeypatch):
+    import meshroom.core
+    template = tmp_path / "described.mgt"
+    template.write_text(json.dumps({"header": {"templateInfo": {"label": " Described ", "category": "Tests",
+                                                                "description": "A template", "icon": 3}},
+                                    "graph": {}}))
+    broken = tmp_path / "broken.mgt"
+    broken.write_text("{")
+    monkeypatch.setattr(meshroom.core, "pipelineTemplates", {"described": str(template), "broken": str(broken)})
+    data, isError = callTool(session, "meshroom_list_templates")
+    assert not isError
+    assert data["templates"][1] == {"key": "described", "label": "Described", "category": "Tests",
+                                    "description": "A template"}
+    assert data["templates"][0]["key"] == "broken" and "error" in data["templates"][0]
