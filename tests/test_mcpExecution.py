@@ -471,3 +471,86 @@ def test_farmJobFinalManifest(editor, call, outputRoot, monkeypatch):
     assert {"jobDir": jobDir, "mode": "fakeFarm", "finalManifest": final} in status["jobs"]
     node = next(n for n in json.load(open(final))["nodes"] if n["name"] == "AppendText_1")
     assert node["status"] == "SUCCESS" and node["execMode"] == "EXTERN"
+
+
+@pytest.fixture
+def farmJob(editor, monkeypatch):
+    """ A fake farm job computing AppendText_1, registered as a submitter registers its jobs. """
+    from meshroom.core.submitter import BaseSubmittedJob, SubmitterOptions, SubmitterOptionsEnum, jobManager
+
+    class Submitter:
+        _name = "fakeFarm"
+        _options = SubmitterOptions(SubmitterOptionsEnum.RETRIEVE, SubmitterOptionsEnum.INTERRUPT_JOB)
+
+    class FakeJob(BaseSubmittedJob):
+        def __init__(self, jobId, submitter):
+            super().__init__(jobId, submitter)
+            self.calls = []
+
+        def pauseJob(self):
+            import logging
+            logging.warning("The farm is busy")  # A warning is not a failure
+            self.calls.append("pause")
+
+        def interruptJob(self):
+            raise RuntimeError("farm unreachable")
+
+        def stopChunkTask(self, node, iteration):
+            self.calls.append(("stop", node.name, iteration))
+
+        def skipChunkTask(self, node, iteration):
+            self.calls.append(("skip", node.name, iteration))
+
+    monkeypatch.setattr(jobManager, "_jobs", {})
+    monkeypatch.setattr(jobManager, "_nodeToJob", {})
+    job = FakeJob(42, Submitter())
+    jobManager.addJob(job, [editor.graph.node("AppendText_1")])
+    # The Task Manager's actions show messages in the application, the UIGraph's parent
+    app = type("App", (), {"showMessage": lambda self, *args: None})()
+    monkeypatch.setattr(editor, "parent", lambda: app)
+    return job
+
+
+@pyside
+def test_controlJobWithoutJob(call):
+    data, isError = call("meshroom_control_job", node="AppendText_2", action="pause")
+    assert isError and data["error"] == "NO_JOB"
+
+
+@pyside
+def test_controlJob(editor, call, farmJob):
+    data, isError = call("meshroom_control_job", node="AppendText_1", action="pause")
+    assert not isError and data["change"].startswith("Would pause job 42"), data
+    assert data["jobId"] == "42" and data["submitter"] == "fakeFarm"
+    assert data["actions"] == ["pause", "interrupt", "stopTask", "skipTask"]
+    assert [n["name"] for n in data["nodes"]] == ["AppendText_1"] and farmJob.calls == []
+    for arguments, code in [({"action": "resume"}, "UNSUPPORTED"), ({"action": "pause", "chunk": 0}, "INVALID_ARGUMENT"),
+                            ({"action": "skipTask"}, "INVALID_ARGUMENT"), ({"action": "nope"}, "INVALID_ARGUMENT")]:
+        data, isError = call("meshroom_control_job", node="AppendText_1", confirm=True, **arguments)
+        assert isError and data["error"] == code, (arguments, data)
+    data, isError = call("meshroom_control_job", node="AppendText_1", action="pause", confirm=True)
+    assert not isError and data["warnings"] == ["WARNING: The farm is busy"], data
+    data, isError = call("meshroom_control_job", node="AppendText_1", action="stopTask", confirm=True)
+    assert not isError and editor.graph.node("AppendText_1").globalStatus == "STOPPED", data
+    # The Task Manager logs the failures of the farm instead of raising them
+    data, isError = call("meshroom_control_job", node="AppendText_1", action="interrupt", confirm=True)
+    assert isError and data["error"] == "JOB_ACTION_FAILED" and "farm unreachable" in data["message"]
+    assert farmJob.calls == ["pause", ("stop", "AppendText_1", -1)]
+
+
+@pyside
+def test_controlJobTasks(editor, call, farmJob):
+    from meshroom.core.node import ExecMode, Status
+    node = editor.graph.node("AppendText_1")
+    node.createChunks()
+    data, isError = call("meshroom_control_job", node="AppendText_1", action="skipTask", chunk=len(node.chunks))
+    assert isError and data["error"] == "INVALID_ARGUMENT"
+    data, isError = call("meshroom_control_job", node="AppendText_1", action="stopTask", chunk=0, confirm=True)
+    assert isError and data["error"] == "NOT_RUNNING"
+    node.chunks[0].upgradeStatusTo(Status.SUBMITTED, ExecMode.EXTERN)
+    data, isError = call("meshroom_control_job", node="AppendText_1", action="stopTask", chunk=0, confirm=True)
+    assert not isError, data
+    data, isError = call("meshroom_control_job", node="AppendText_1", action="skipTask", chunk=0, confirm=True)
+    assert not isError and node.chunks[0].status.status == Status.SUCCESS, data
+    iteration = node.chunks[0].range.iteration
+    assert farmJob.calls == [("stop", "AppendText_1", iteration), ("skip", "AppendText_1", iteration)]

@@ -9,6 +9,7 @@ import time
 from typing import List
 
 import meshroom.core
+from meshroom.core.submitter import SubmitterOptionsEnum, jobManager
 from meshroom.mcp import background, pipeline
 from meshroom.mcp.editing import checkTopLevelKeysKept, editState, findNode
 from meshroom.mcp.rpc import LogCapture, Tool
@@ -285,7 +286,7 @@ def cancel(session: Session, arguments: dict) -> dict:
     editor.updateGraphComputingStatus()
     if not editor.isComputingLocally():
         if editor.isComputingExternally():
-            raise ToolError("NOT_LOCAL", "The computation runs on a render farm: cancel it from the farm manager.")
+            raise ToolError("NOT_LOCAL", "The computation runs on a render farm: interrupt it with meshroom_control_job.")
         return {"change": "Nothing to cancel: no local computation is running", **computationState(editor)}
     chunks = runningChunks(graph)
     nodes = list(dict.fromkeys(c.node for c in chunks))
@@ -306,6 +307,86 @@ def cancel(session: Session, arguments: dict) -> dict:
     }
     if aliveProcesses or editor.isComputingLocally():
         raise ToolError("CANCEL_INCOMPLETE", f"After the stop: {data}")
+    return data
+
+
+# Farm jobs
+
+# Actions of the Task Manager on farm jobs: UIGraph method, submitter capability, and whether a chunk is
+# required (True), refused (False) or optional (None: without one, 'stopTask' stops all the tasks of the node)
+JOB_ACTIONS = {
+    "pause": ("pauseJob", SubmitterOptionsEnum.INTERRUPT_JOB, False),
+    "resume": ("resumeJob", SubmitterOptionsEnum.RESUME_JOB, False),
+    "interrupt": ("interruptJob", SubmitterOptionsEnum.INTERRUPT_JOB, False),
+    "restartErrors": ("restartJobErrorTasks", SubmitterOptionsEnum.RESUME_JOB, False),
+    "stopTask": ("stopTask", SubmitterOptionsEnum.INTERRUPT_JOB, None),
+    "restartTask": ("restartTask", SubmitterOptionsEnum.RESUME_JOB, True),
+    "skipTask": ("skipTask", SubmitterOptionsEnum.INTERRUPT_JOB, True),
+}
+
+
+def jobDescription(graph, job) -> dict:
+    """ The farm job, the actions its submitter supports, and the statuses of its nodes read from the cache. """
+    uids = set(jobManager.getAllNodesUIDForJob(job))
+    nodes = [n for n in graph.nodes if n._uid in uids]
+    for node in nodes:
+        refreshFromCache(node)
+    data = {"jobId": str(job.jid), "submitter": job.submitterName,
+            "actions": [a for a, (_, option, _) in JOB_ACTIONS.items() if job.submitterOptions.includes(option)]}
+    addList(data, "nodes", [nodeStatus(n) for n in nodes])
+    return data
+
+
+def controlJob(session: Session, arguments: dict) -> dict:
+    editor = session.editor()
+    graph = editor.graph
+    node = findNode(graph, arguments["node"])
+    action = arguments["action"]
+    if action not in JOB_ACTIONS:
+        raise ToolError("INVALID_ARGUMENT", f"Unknown action {action!r}, expected one of {list(JOB_ACTIONS)}")
+    method, option, chunkRule = JOB_ACTIONS[action]
+    job = jobManager.getNodeJob(node)
+    if job is None:
+        raise ToolError("NO_JOB", f"{node.name} is not part of a farm job known to Meshroom: a local computation is "
+                        "stopped with meshroom_cancel.")
+    chunk = None
+    if "chunk" in arguments:
+        if chunkRule is False:
+            raise ToolError("INVALID_ARGUMENT", f"'{action}' acts on the whole job: it takes no 'chunk'")
+        chunks = list(node.chunks) if node.chunksCreated else []
+        if not 0 <= arguments["chunk"] < len(chunks):
+            raise ToolError("INVALID_ARGUMENT", f"{node.name} has {len(chunks)} chunks: 'chunk' is out of range")
+        chunk = chunks[arguments["chunk"]]
+    elif chunkRule:
+        raise ToolError("INVALID_ARGUMENT", f"'{action}' acts on one task: give its 'chunk'")
+    data = {"node": node.name, "action": action, **jobDescription(graph, job)}
+    if action not in data["actions"]:
+        raise ToolError("UNSUPPORTED", f"The submitter {job.submitterName!r} does not support '{action}': it supports "
+                        f"{data['actions']}")
+    if action == "stopTask" and chunk is not None:
+        chunk.updateStatusFromCache()
+        if not chunk.isAlreadySubmitted():
+            raise ToolError("NOT_RUNNING", f"Chunk {chunk.chunkIndex} of {node.name} is not submitted nor running.")
+    target = f"chunk {chunk.chunkIndex} of {node.name}" if chunk else (
+        f"the tasks of {node.name}" if chunkRule is None else f"job {job.jid}")
+    if not arguments.get("confirm"):
+        return {"change": f"Would {action} {target}; nothing done: pass confirm=true", **data}
+    with LogCapture() as capture:
+        try:
+            if chunk is None and chunkRule is None:
+                editor.stopNode(node)
+            else:
+                getattr(editor, method)(chunk if chunk is not None else node)
+        except Exception as e:
+            raise ToolError("JOB_ACTION_FAILED", f"{type(e).__name__}: {e}")
+    # The Task Manager's actions and the submitters log their failures ("Error on <method>") instead of raising
+    # them; the other warnings are expected, such as the downgrade of the statuses of the restarted tasks
+    failures = [line for line in capture.lines if line.startswith(("ERROR:", "CRITICAL:", "WARNING: Error on "))]
+    if failures:
+        raise ToolError("JOB_ACTION_FAILED", " | ".join(failures))
+    data = {"change": f"{action} {target}: done", "node": node.name, "action": action, **jobDescription(graph, job)}
+    if capture.lines:
+        data["warnings"] = capture.lines
     return data
 
 
@@ -377,9 +458,24 @@ def createExecutionTools(session: Session) -> List[Tool]:
                  "Stop the local computation, as the Stop button: kills the running processes and waits for them. "
                  "Returns the statuses checked after the stop and how long the application was blocked. A stopped "
                  "chunk ends STOPPED or ERROR, depending on when its process is killed. Results already computed "
-                 "are kept. Farm jobs must be cancelled from the farm manager.",
+                 "are kept. Farm jobs are controlled with meshroom_control_job.",
                  {"type": "object", "additionalProperties": False, "properties": {}},
                  bind(cancel)),
+        makeTool("meshroom_control_job",
+                 "Control the farm job computing a node, as the job and task buttons of the Task Manager: 'pause' "
+                 "(no new task starts), 'resume', 'interrupt' (kills the running tasks), 'restartErrors' (restarts "
+                 "the failed tasks and resumes), and on one task ('chunk'): 'stopTask' (all the node's tasks without "
+                 "'chunk'), 'restartTask', 'skipTask' (the job goes on as if the task succeeded: its outputs are "
+                 "missing). Without confirm=true, only describes the job: id, submitter, the actions it supports, "
+                 "and the statuses of its nodes. Refused for a node without farm job (NO_JOB) and for an action "
+                 "its submitter does not support (UNSUPPORTED).",
+                 {"type": "object", "additionalProperties": False, "required": ["node", "action"], "properties": {
+                     "node": {"type": "string", "description": "A node computed by the job"},
+                     "action": {"type": "string", "enum": list(JOB_ACTIONS), "description": "The action"},
+                     "chunk": {"type": "integer", "description": "Chunk index, for the task actions"},
+                     "confirm": {"type": "boolean", "description": "Required to actually act"},
+                 }},
+                 bind(controlJob)),
         makeTool("meshroom_get_outputs",
                  "Output attributes of nodes with their resolved values. For files: 'pattern' (placeholders such "
                  "as <VIEW_ID> replaced by '*'), the number of files on disk that 'matches' it, and the number "
