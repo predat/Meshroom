@@ -633,3 +633,40 @@ def test_openProjectLoadFailure(editor, projectCall, projectRoot):
     (projectRoot / "broken.mg").write_text("{")
     data, isError = projectCall("meshroom_open_project", path=str(projectRoot / "broken.mg"))
     assert isError and data["error"] == "LOAD_FAILED", data
+
+
+@pyside
+def test_undoRedo(editor, call):
+    data, isError = call("meshroom_redo")
+    assert isError and data["error"] == "NOTHING_TO_REDO"
+    call("meshroom_set_parameter", attribute="AppendText_1.inputText", value="changed")
+    undoText = editor.undoStack.undoText
+    data, isError = call("meshroom_undo", expected="Add Node Nope_1")
+    assert isError and data["error"] == "UNEXPECTED_CHANGE"
+    data, isError = call("meshroom_undo", dry_run=True)
+    assert not isError and data["dryRun"] and editor.graph.node("AppendText_1").inputText.value == "changed"
+    data, isError = call("meshroom_undo", expected=undoText)
+    assert not isError, data
+    assert data["redo"] == undoText and not data["dirty"]
+    assert editor.graph.node("AppendText_1").inputText.value != "changed"
+    data, isError = call("meshroom_redo", expected=undoText)
+    assert not isError and data["undo"] == undoText and data["dirty"]
+    assert editor.graph.node("AppendText_1").inputText.value == "changed"
+    call("meshroom_undo")
+    data, isError = call("meshroom_undo")
+    assert isError and data["error"] == "NOTHING_TO_UNDO"
+
+
+@pyside
+def test_undoRedoAreLockedDuringComputation(editor, call):
+    # One change to undo and one to redo, both locked as when a computation starts
+    call("meshroom_set_parameter", attribute="AppendText_1.inputText", value="changed")
+    call("meshroom_set_parameter", attribute="AppendText_2.inputText", value="changed")
+    call("meshroom_undo")
+    editor.undoStack.lockAtThisIndex()
+    try:
+        for name, code in [("meshroom_undo", "UNDO_LOCKED"), ("meshroom_redo", "REDO_LOCKED")]:
+            data, isError = call(name)
+            assert isError and data["error"] == code, (name, data)
+    finally:
+        editor.undoStack.unlock()

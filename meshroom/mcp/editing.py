@@ -586,6 +586,36 @@ def saveProject(session: Session, arguments: dict) -> dict:
     return {"change": change[0].upper() + change[1:], "path": target, "previousPath": current, **editState(editor)}
 
 
+# Undo and redo
+
+def undoOrRedo(session: Session, arguments: dict, redo: bool) -> dict:
+    """ Undo or redo the last change of Meshroom's undo stack, as Edit > Undo/Redo, with the same locks. """
+    editor = session.editor()
+    undoStack = editor.undoStack
+    action = "redo" if redo else "undo"
+    if not (undoStack.canRedo if redo else undoStack.canUndo):
+        raise ToolError(f"NOTHING_TO_{action.upper()}", f"There is nothing to {action}.")
+    # While computing, the changes made before the computation cannot be undone, nor the undone ones redone
+    if undoStack.lockedRedo if redo else not undoStack.isUndoableIndex:
+        raise ToolError(f"{action.upper()}_LOCKED", f"Meshroom locks {action} while a computation runs.")
+    text = undoStack.redoText if redo else undoStack.undoText
+    expected = arguments.get("expected")
+    if expected is not None and expected != text:
+        raise ToolError("UNEXPECTED_CHANGE", f"The change to {action} is {text!r}, not {expected!r}: it may have been "
+                        "made in the UI meanwhile.")
+    if arguments.get("dry_run"):
+        return {**dryRunResult(editor, f"{action} {text!r}"), "redo": undoStack.redoText or None}
+    with LogCapture() as capture:
+        try:
+            undoStack.redo() if redo else undoStack.undo()
+        except Exception as e:
+            raise ToolError("MUTATION_FAILED", f"{type(e).__name__}: {e}")
+    data = {"change": f"{'Redid' if redo else 'Undid'} {text!r}", **editState(editor), "redo": undoStack.redoText or None}
+    if capture.lines:
+        data["warnings"] = capture.lines
+    return data
+
+
 # Opening and creating projects
 
 def projectToOpen(session: Session, path: str) -> str:
@@ -683,6 +713,8 @@ def createEditingTools(session: Session) -> List[Tool]:
     undoable = " Undoable in Meshroom (Ctrl+Z); not saved to disk."
     discardChanges = {"type": "boolean", "description": "Replace the open project even if it has unsaved changes, "
                                                         "which are lost; default false"}
+    expectedChange = {"type": "string", "description": "The change you expect to undo/redo, e.g. 'Add Node "
+                                                       "CameraInit_2': refused (UNEXPECTED_CHANGE) if it is another one"}
     return [
         makeTool("meshroom_set_parameter",
                  "Set the value of an input attribute: JSON value of the attribute's type (list for list attributes, "
@@ -740,6 +772,17 @@ def createEditingTools(session: Session) -> List[Tool]:
                  schema([], path={"type": "string", "description": "Absolute path of the new .mg file"},
                         overwrite={"type": "boolean", "description": "Allow replacing an existing file"}),
                  bind(saveProject)),
+        makeTool("meshroom_undo",
+                 "Undo the last change of the open project, as Edit > Undo: whoever made it, the user in the UI or a "
+                 "tool; 'undo' in the results of the editing tools names it. Refused while a computation locks it "
+                 "(UNDO_LOCKED).",
+                 schema([], expected=expectedChange),
+                 lambda arguments: undoOrRedo(session, arguments, redo=False)),
+        makeTool("meshroom_redo",
+                 "Redo the last undone change of the open project, as Edit > Redo. Refused while a computation locks "
+                 "it (REDO_LOCKED).",
+                 schema([], expected=expectedChange),
+                 lambda arguments: undoOrRedo(session, arguments, redo=True)),
         makeTool("meshroom_open_project",
                  "Open a project file (an absolute .mg path inside a project root of the 'MCP/projectRoots' setting) "
                  "in place of the open project, as File > Open does; it becomes a recent project. Refused while a "
