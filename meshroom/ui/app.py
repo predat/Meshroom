@@ -374,6 +374,8 @@ class MeshroomApp(QApplication):
             getOutputRoots=lambda: QSettings().value("MCP/outputRoots", [], type=list),
             runInBackground=BackgroundTasks(parent=self).run,
             getManifestHashLimit=lambda: QSettings().value("MCP/manifestHashLimit", 1 << 30, type=int),
+            openProject=self.openProject,
+            newProject=self._activeProject.new,
         )
         mcpTools = (createTools(mcpSession) + createEditingTools(mcpSession) + createExecutionTools(mcpSession)
                     + createPipelineTools(mcpSession))
@@ -533,6 +535,19 @@ class MeshroomApp(QApplication):
         """
         self._activeProject.saveAs(projectFile)
         self.addRecentProjectFile(projectFile)
+
+    def openProject(self, projectFile: str) -> bool:
+        """
+        Open 'projectFile' in place of the open project and add it to the recent files, as File > Open does.
+        Return whether it was loaded.
+        """
+        if not self._activeProject.load(projectFile):
+            return False
+        if self._activeProject.graph.filepath:
+            self.addRecentProjectFile(projectFile)
+        else:  # A template file opened as a new project
+            self.addRecentTemplateFile(projectFile)
+        return True
 
     @Slot(str)
     @Slot(QUrl)

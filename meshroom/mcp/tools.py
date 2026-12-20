@@ -50,7 +50,9 @@ class Session:
                  saveAs: Optional[Callable[[str], None]] = None, getInputRoots: Callable[[], List[str]] = list,
                  getOutputRoots: Callable[[], List[str]] = list,
                  runInBackground: Callable[[Callable, Callable], None] = lambda work, done: done(work()),
-                 getManifestHashLimit: Callable[[], int] = lambda: 1 << 30):
+                 getManifestHashLimit: Callable[[], int] = lambda: 1 << 30,
+                 openProject: Optional[Callable[[str], bool]] = None,
+                 newProject: Optional[Callable[[str], bool]] = None):
         self.getGraph = getGraph  # The open project's graph, None when no project is open
         self.getProjectRoots = getProjectRoots  # Folders meshroom_list_projects/save_project may use
         self.getApplicationState = getApplicationState  # Application-level state, added to meshroom_environment
@@ -63,6 +65,10 @@ class Session:
         # runInBackground(work, done): work() off the main thread, then done(result) on it; synchronous by default
         self.runInBackground = runInBackground
         self.getManifestHashLimit = getManifestHashLimit  # Bytes of source files a manifest may hash
+        # openProject(path) and newProject(templateKey, "" for an empty project) replace the open project as the UI
+        # does, and return whether it loaded; None if this session cannot replace the project
+        self.openProject = openProject
+        self.newProject = newProject
 
     def graph(self) -> Graph:
         graph = self.getGraph()

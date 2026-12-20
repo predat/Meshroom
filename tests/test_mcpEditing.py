@@ -542,3 +542,94 @@ def test_upgradeNodesRefusals(outdated, call, arguments, code):
 def test_upgradeNodesWithNothingToUpgrade(call):
     data, isError = call("meshroom_upgrade_nodes")
     assert isError and data["error"] == "NOTHING_TO_UPGRADE"
+
+
+@pytest.fixture
+def projectCall(editor, projectRoot, monkeypatch):
+    """ Call the tools of a session which opens and creates projects through the UIGraph, as the application does. """
+    import meshroom.core
+    from meshroom.mcp.editing import createEditingTools
+    from meshroom.mcp.tools import Session, createTools
+    monkeypatch.setattr(meshroom.core, "pipelineTemplates", {"fixture": FIXTURE})
+
+    def openProject(path):
+        editor.loadGraph(path)
+        return True
+
+    def newProject(template):
+        editor.initFromTemplate(meshroom.core.pipelineTemplates[template] if template else "")
+        return True
+
+    session = Session(lambda: editor.graph, lambda: [str(projectRoot)], getEditor=lambda: editor,
+                      openProject=openProject, newProject=newProject)
+    tools = {t.name: t for t in createTools(session) + createEditingTools(session)}
+
+    def callTool(name, **arguments):
+        result = tools[name].handler(arguments)
+        return json.loads(result["content"][0]["text"]), result["isError"]
+    return callTool
+
+
+@pyside
+def test_openProjectRefusals(editor, projectCall, call, projectRoot, tmp_path):
+    shutil.copy(FIXTURE, tmp_path / "outside.mg")
+    (projectRoot / "link.mg").symlink_to(tmp_path / "outside.mg")
+    (projectRoot / "folder.mg").mkdir()
+    before = snapshot(editor.graph)
+    for path, code in [
+        ("relative.mg", "INVALID_PATH"),
+        (str(projectRoot / "file.txt"), "INVALID_PATH"),
+        (str(tmp_path / "outside.mg"), "PATH_OUTSIDE_ROOTS"),
+        (str(projectRoot / "link.mg"), "PATH_OUTSIDE_ROOTS"),
+        (str(projectRoot / "missing.mg"), "INVALID_PATH"),
+        (str(projectRoot / "folder.mg"), "INVALID_PATH"),
+    ]:
+        data, isError = projectCall("meshroom_open_project", path=path)
+        assert isError and data["error"] == code, (path, data)
+    # The session of the 'call' fixture cannot replace the project
+    shutil.copy(FIXTURE, projectRoot / "project.mg")
+    data, _ = call("meshroom_open_project", path=str(projectRoot / "project.mg"))
+    assert data["error"] == "READ_ONLY"
+    assert snapshot(editor.graph) == before
+
+
+@pyside
+def test_openProjectWithUnsavedChanges(editor, projectCall, projectRoot):
+    shutil.copy(FIXTURE, projectRoot / "project.mg")
+    path = str(projectRoot / "project.mg")
+    projectCall("meshroom_set_parameter", attribute="AppendText_1.inputText", value="changed")
+    data, isError = projectCall("meshroom_open_project", path=path)
+    assert isError and data["error"] == "UNSAVED_CHANGES"
+    data, isError = projectCall("meshroom_open_project", path=path, discardChanges=True, dry_run=True)
+    assert not isError and data["dryRun"] and data["discardedChanges"]
+    assert editor.graph.node("AppendText_1").inputText.value == "changed"
+    data, isError = projectCall("meshroom_open_project", path=path, discardChanges=True)
+    assert not isError, data
+    assert data["path"] == path and data["discardedChanges"] and not data["dirty"]
+    assert data["nodes"] == len(editor.graph.nodes) > 0 and editor.graph.filepath == path
+    assert editor.graph.node("AppendText_1").inputText.value != "changed"
+
+
+@pyside
+def test_newProject(editor, projectCall):
+    data, isError = projectCall("meshroom_new_project", template="fixtur")
+    assert isError and data["error"] == "UNKNOWN_TEMPLATE" and "fixture" in data["message"]
+    data, isError = projectCall("meshroom_new_project", template="fixture")
+    assert not isError, data
+    assert data["path"] is None and data["nodes"] == len(editor.graph.nodes) > 0 and not editor.graph.filepath
+    data, isError = projectCall("meshroom_new_project")
+    assert not isError and data["nodes"] == 0 and len(editor.graph.nodes) == 0
+
+
+@pyside
+def test_replacingTheProjectIsRefusedWhileComputing(editor, projectCall, monkeypatch):
+    monkeypatch.setattr(editor, "isComputingLocally", lambda: True)
+    data, isError = projectCall("meshroom_new_project")
+    assert isError and data["error"] == "COMPUTING" and len(editor.graph.nodes) > 0
+
+
+@pyside
+def test_openProjectLoadFailure(editor, projectCall, projectRoot):
+    (projectRoot / "broken.mg").write_text("{")
+    data, isError = projectCall("meshroom_open_project", path=str(projectRoot / "broken.mg"))
+    assert isError and data["error"] == "LOAD_FAILED", data

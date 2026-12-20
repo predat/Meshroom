@@ -12,6 +12,7 @@ import os
 import re
 from typing import Callable, List, Optional
 
+import meshroom.core
 from meshroom.core import desc, nodeVersion, pluginManager
 from meshroom.core.attribute import Attribute, ListAttribute
 from meshroom.core.exception import InvalidEdgeError
@@ -19,7 +20,8 @@ from meshroom.core.node import Position
 from meshroom import multiview
 from meshroom.mcp import security
 from meshroom.mcp.rpc import LogCapture, Tool
-from meshroom.mcp.tools import PROJECT_EXTENSION, Session, ToolError, addList, boundValue, makeTool, nodeSummary
+from meshroom.mcp.tools import (MAX_VALUE_LENGTH, PROJECT_EXTENSION, Session, ToolError, addList, boundValue, makeTool,
+                                nodeSummary)
 from meshroom.ui import commands
 
 # Attributes filled from the images by the native import (they need the image metadata): setting them by hand is
@@ -584,6 +586,88 @@ def saveProject(session: Session, arguments: dict) -> dict:
     return {"change": change[0].upper() + change[1:], "path": target, "previousPath": current, **editState(editor)}
 
 
+# Opening and creating projects
+
+def projectToOpen(session: Session, path: str) -> str:
+    """ Canonical path of an existing project file inside a project root. """
+    if not os.path.isabs(path) or not path.endswith(PROJECT_EXTENSION):
+        raise ToolError("INVALID_PATH", f"Expected an absolute path to a '{PROJECT_EXTENSION}' file, got {path!r}")
+    roots = session.getProjectRoots()
+    if not roots:
+        raise ToolError("NO_PROJECT_ROOTS", "No project roots are configured: set the 'MCP/projectRoots' setting "
+                        "of Meshroom to the folders where projects may be opened from.")
+    target = os.path.realpath(path)
+    if not any(security.isUnder(target, root) for root in security.validRoots(roots)):
+        raise ToolError("PATH_OUTSIDE_ROOTS", f"{path!r} is not inside a project root {roots}")
+    if not os.path.isfile(target):
+        raise ToolError("INVALID_PATH", f"{path!r} is not a file")
+    return target
+
+
+def checkReplaceable(session: Session, arguments: dict) -> dict:
+    """
+    Refuse to replace the open project while it computes locally or, unless discardChanges=true, while it has
+    unsaved changes, as the UI asks before opening another project. Return what is replaced.
+    """
+    if session.openProject is None or session.newProject is None:
+        raise ToolError("READ_ONLY", "This session cannot open or create projects.")
+    editor = session.getEditor()
+    if editor is None:
+        return {"previousPath": None}
+    if editor.isComputingLocally():
+        raise ToolError("COMPUTING", "A local computation is running: wait for it or use meshroom_cancel.")
+    replaced = {"previousPath": editor.graph.filepath or None}
+    if not editor.undoStack.isClean():
+        if not arguments.get("discardChanges"):
+            raise ToolError("UNSAVED_CHANGES", "The open project has unsaved changes: save them with "
+                            "meshroom_save_project, or pass discardChanges=true to lose them.")
+        replaced["discardedChanges"] = True
+    return replaced
+
+
+def replaceProject(session: Session, change: str, load: Callable[[], bool], replaced: dict) -> dict:
+    """ Run 'load', which replaces the open project, and describe the project it opened. """
+    with LogCapture() as capture:
+        try:
+            loaded = load()
+        except Exception as e:
+            raise ToolError("LOAD_FAILED", f"{type(e).__name__}: {e}")
+    if not loaded:
+        reason = " | ".join(capture.lines) or "Meshroom could not load it"
+        raise ToolError("LOAD_FAILED", reason[:MAX_VALUE_LENGTH])
+    graph = session.graph()
+    data = {"change": change, "path": graph.filepath or None, **replaced, "nodes": len(graph.nodes)}
+    issues = sum(1 for node in graph.nodes if node.isCompatibilityNode)
+    if issues:
+        data["compatibilityIssues"] = f"{issues} nodes: see meshroom_validate_graph and meshroom_upgrade_nodes"
+    if capture.lines:
+        data["warnings"] = [line[:MAX_VALUE_LENGTH] for line in capture.lines]
+    return {**data, **editState(session.editor())}
+
+
+def openProject(session: Session, arguments: dict) -> dict:
+    target = projectToOpen(session, arguments["path"])
+    replaced = checkReplaceable(session, arguments)
+    if arguments.get("dry_run"):
+        return {"dryRun": True, "change": f"Would open {target}", "path": target, **replaced}
+    return replaceProject(session, f"Opened {target}", lambda: session.openProject(target), replaced)
+
+
+def newProject(session: Session, arguments: dict) -> dict:
+    template = arguments.get("template", "")
+    templates = meshroom.core.pipelineTemplates
+    if template and template not in templates:
+        close = difflib.get_close_matches(template, list(templates), n=5)
+        raise ToolError("UNKNOWN_TEMPLATE", f"Unknown template {template!r}" + (f", close: {close}" if close else "")
+                        + ": see meshroom_list_templates")
+    replaced = checkReplaceable(session, arguments)
+    created = f"a project from the template {template!r}" if template else "an empty project"
+    if arguments.get("dry_run"):
+        return {"dryRun": True, "change": f"Would create {created}", **replaced}
+    return replaceProject(session, f"Created {created}, never saved: save it with meshroom_save_project and a path",
+                          lambda: session.newProject(template), replaced)
+
+
 # Declarations
 
 def createEditingTools(session: Session) -> List[Tool]:
@@ -597,6 +681,8 @@ def createEditingTools(session: Session) -> List[Tool]:
     attributeName = {"type": "string", "description": "Full attribute name: 'Node.attribute', 'Node.group.child' "
                      "or 'Node.list[0]'"}
     undoable = " Undoable in Meshroom (Ctrl+Z); not saved to disk."
+    discardChanges = {"type": "boolean", "description": "Replace the open project even if it has unsaved changes, "
+                                                        "which are lost; default false"}
     return [
         makeTool("meshroom_set_parameter",
                  "Set the value of an input attribute: JSON value of the attribute's type (list for list attributes, "
@@ -654,4 +740,21 @@ def createEditingTools(session: Session) -> List[Tool]:
                  schema([], path={"type": "string", "description": "Absolute path of the new .mg file"},
                         overwrite={"type": "boolean", "description": "Allow replacing an existing file"}),
                  bind(saveProject)),
+        makeTool("meshroom_open_project",
+                 "Open a project file (an absolute .mg path inside a project root of the 'MCP/projectRoots' setting) "
+                 "in place of the open project, as File > Open does; it becomes a recent project. Refused while a "
+                 "local computation runs (COMPUTING), and if the open project has unsaved changes (UNSAVED_CHANGES) "
+                 "unless discardChanges=true. Clears the undo stack.",
+                 schema(["path"], path={"type": "string", "description": "Absolute path of the .mg file"},
+                        discardChanges=discardChanges),
+                 bind(openProject)),
+        makeTool("meshroom_new_project",
+                 "Create a new project in place of the open project, from a pipeline template (see "
+                 "meshroom_list_templates) or empty, as the homepage does; output nodes of the template are left out. "
+                 "The project is not saved: save it with meshroom_save_project and a path. Same refusals as "
+                 "meshroom_open_project. Clears the undo stack.",
+                 schema([], template={"type": "string", "description": "Template key, e.g. 'photogrammetry'; "
+                                                                       "an empty project by default"},
+                        discardChanges=discardChanges),
+                 bind(newProject)),
     ]
