@@ -173,6 +173,15 @@ ApplicationWindow {
         onTriggered: _PaletteManager.togglePalette()
     }
 
+    // A project opened or created outside of the UI (MCP server) shows the application page
+    Connections {
+        target: _currentScene
+        function onActiveChanged() {
+            if (_currentScene.active && mainStack.currentItem instanceof Homepage)
+                mainStack.push("Application.qml")
+        }
+    }
+
     StackView {
         id: mainStack
         anchors.fill: parent
